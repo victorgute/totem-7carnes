@@ -350,13 +350,14 @@
     <p>Pedido <b id="pix-numero"></b> · <b id="pix-nome"></b></p>
     <div class="numero-pedido" id="pix-valor" style="font-size:3em"></div>
     <div id="pix-qr" style="background:#fff; padding:1em; border-radius:18px; box-shadow:var(--sombra); border:1px solid var(--linha); line-height:0"></div>
-    <p>1. Abra o app do seu banco e escolha <b>Pix &gt; Ler QR Code</b>.<br>2. Confira o valor e o recebedor e pague.<br>3. Depois toque em <b>Já paguei</b> e pegue seu comprovante.</p>
+    <p id="pix-instrucoes">1. Abra o app do seu banco e escolha <b>Pix &gt; Ler QR Code</b>.<br>2. Confira o valor e o recebedor e pague.<br>3. Depois toque em <b>Já paguei</b> e pegue seu comprovante.</p>
+    <p id="pix-status" style="font-weight:700; font-size:1.2em; color:var(--destaque); min-height:1.4em"></p>
     <p style="font-size:.8em">Recebedor: <span id="pix-recebedor"></span></p>
   </div>
   <div class="rodape">
     <button class="btn secundario" data-acao="pix-voltar">Voltar</button>
     <div class="total"></div>
-    <button class="btn" data-acao="pix-pago">Já paguei ✓</button>
+    <button class="btn" id="btn-pix-pago" data-acao="pix-pago">Já paguei ✓</button>
   </div>
 </section>
 
@@ -2733,7 +2734,7 @@ var qrcode = function() {
   const TEMPO_AVISO = 15;               // segundos do aviso até cancelar
   const TEMPO_FIM = 20;                 // segundos na tela final
   const TEMPO_INATIVO_PIX = 180;        // na tela do Pix o cliente está pagando no celular
-  const VERSAO = "20261115-204910";          // trocado por gerar-totem.py a cada publicação
+  const VERSAO = "20261208-162719";          // trocado por gerar-totem.py a cada publicação
 
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => [...document.querySelectorAll(s)];
@@ -2755,7 +2756,9 @@ var qrcode = function() {
   let carrinho = [];
   let nomeCliente = "";
   let formaPagamento = "caixa";
-  let pedidoPix = null;   // { num, txid, payload }
+  let pedidoPix = null;   // { num, txid, payload } no modo simples; { num, backendId, payload } com o backend
+  let backend = null;     // preenchido quando o app é servido pelo backend local do totem (http://localhost)
+  let timerPix = null, enviando = false;
   let atual = null;      // item sendo montado: { item, escolhas: {grupoId: {opcao: qtd}}, qtd, obs, editando }
 
   // ---------------------------------------------------------------- telas
@@ -3079,6 +3082,9 @@ var qrcode = function() {
     $("#pix-nome").textContent = nomeCliente;
     $("#pix-valor").textContent = real(totalPedido());
     $("#pix-recebedor").textContent = pix.nome;
+    $("#pix-instrucoes").innerHTML = "1. Abra o app do seu banco e escolha <b>Pix &gt; Ler QR Code</b>.<br>2. Confira o valor e o recebedor e pague.<br>3. Depois toque em <b>Já paguei</b> e pegue seu comprovante.";
+    $("#pix-status").textContent = "";
+    $("#btn-pix-pago").style.display = "";
     $("#pix-corpo").scrollTop = 0;
     mostrar("pix");
   }
@@ -3120,20 +3126,89 @@ var qrcode = function() {
   }
 
   let timerFim = null;
-  function confirmarPedido() {
+  async function confirmarPedido() {
+    if (enviando) return;
+    if (backend) {
+      enviando = true;
+      try { if (await confirmarNoBackend()) return; }
+      catch (e) { console.warn("backend indisponível:", e); backend = null; toast("Sistema da loja indisponível — usando o modo simples"); }
+      finally { enviando = false; }
+    }
     if (formaPagamento === "pix") { abrirPix(); return; }
     finalizar(proximoNumero(), "caixa");
   }
 
-  function finalizar(num, forma) {
-    montarRecibo(num, forma);
-    $("#fim-instrucao").innerHTML = forma === "pix"
+  // Envia o pedido ao backend local. Retorna true se o fluxo seguiu pelo backend.
+  async function confirmarNoBackend() {
+    const itensApi = carrinho.map((l) => ({ id: l.id, qtd: l.qtd, escolhas: l.escolhas, obs: l.obs }));
+    const r = await fetch("/api/pedidos", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ forma: formaPagamento, nome: nomeCliente, itens: itensApi }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 400) { toast(j.erro || "Pedido inválido"); return true; }     // erro do pedido: não troca de modo
+    if (!r.ok) throw new Error(j.erro || "HTTP " + r.status);
+    if (j.forma === "caixa") { finalizar(j.numero, "caixa", true); return true; }
+    abrirPixBackend(j);
+    return true;
+  }
+
+  function desenharQr(texto) {
+    const qr = qrcode(0, "M"); qr.addData(texto); qr.make();
+    const lado = Math.min(innerWidth * 0.62, innerHeight * 0.36);
+    $("#pix-qr").innerHTML = qr.createSvgTag({ cellSize: 1, margin: 0, scalable: true });
+    const svg = $("#pix-qr svg"); svg.style.width = svg.style.height = lado + "px";
+  }
+
+  function abrirPixBackend(j) {
+    pedidoPix = { num: j.numero, backendId: j.id, payload: j.copiaCola };
+    desenharQr(j.copiaCola);
+    $("#pix-numero").textContent = "#" + j.numero;
+    $("#pix-nome").textContent = nomeCliente;
+    $("#pix-valor").textContent = real(j.total);
+    $("#pix-recebedor").textContent = C.loja.nome;
+    $("#pix-instrucoes").innerHTML = "1. Abra o app do seu banco e escolha <b>Pix &gt; Ler QR Code</b>.<br>2. Confira o valor e pague.<br>3. A confirmação aparece aqui sozinha e o comprovante é impresso.";
+    $("#pix-status").textContent = "Aguardando o pagamento…";
+    $("#btn-pix-pago").style.display = "none";
+    $("#pix-corpo").scrollTop = 0;
+    mostrar("pix");
+    clearInterval(timerPix);
+    timerPix = setInterval(async () => {
+      if (!pedidoPix || !pedidoPix.backendId) { clearInterval(timerPix); return; }
+      try {
+        const r = await fetch(`/api/pedidos/${pedidoPix.backendId}`, { signal: AbortSignal.timeout(5000) });
+        const st = (await r.json()).status;
+        if (st === "pago") {
+          clearInterval(timerPix);
+          $("#pix-status").textContent = "Pagamento confirmado! ✓";
+          const num = pedidoPix.num;
+          setTimeout(() => finalizar(num, "pix-pago", true), 1200);
+        } else if (["expirado", "cancelado", "divergente", "falhou"].includes(st)) {
+          clearInterval(timerPix);
+          $("#pix-status").textContent = st === "expirado" ? "O QR Code expirou. Toque em Voltar para gerar outro ou pagar no caixa." : "Pagamento não concluído. Toque em Voltar.";
+        }
+      } catch (e) { /* tenta de novo no próximo ciclo */ }
+    }, 2000);
+  }
+
+  function cancelarPixBackend() {
+    clearInterval(timerPix);
+    if (pedidoPix && pedidoPix.backendId) fetch(`/api/pedidos/${pedidoPix.backendId}/cancelar`, { method: "POST" }).catch(() => {});
+  }
+
+  function finalizar(num, forma, impressoNoBackend = false) {
+    if (!impressoNoBackend) montarRecibo(num, forma);
+    $("#fim-instrucao").innerHTML = forma === "pix-pago"
+      ? "<b>Pagamento confirmado!</b> Pegue o comprovante impresso.<br>Vamos chamar seu nome quando estiver pronto."
+      : forma === "pix"
       ? "Pegue o comprovante impresso.<br>A loja confere o Pix e chama seu nome quando estiver pronto."
       : "Pegue o comprovante impresso e <b>pague no caixa</b>.<br>Vamos chamar seu nome quando estiver pronto.";
     $("#fim-numero").textContent = "#" + num;
     $("#fim-titulo").textContent = "Obrigado, " + nomeCliente + "!";
     mostrar("fim");
-    setTimeout(() => window.print(), 300);
+    pedidoPix = forma === "pix-pago" ? null : pedidoPix;   // pago: nada a cancelar no reinício
+    if (!impressoNoBackend) setTimeout(() => window.print(), 300);
     let s = TEMPO_FIM;
     $("#fim-contagem").textContent = `Voltando ao início em ${s}s`;
     clearInterval(timerFim);
@@ -3142,6 +3217,7 @@ var qrcode = function() {
 
   function reiniciar() {
     clearInterval(timerFim);
+    if (pedidoPix && pedidoPix.backendId) cancelarPixBackend();
     carrinho = []; nomeCliente = ""; atual = null; obsTemp = ""; formaPagamento = "caixa"; pedidoPix = null;
     atualizarResumo();
     atualizarVisor("#visor-nome", "", "Digite seu nome");
@@ -3220,8 +3296,8 @@ var qrcode = function() {
     "adicionar": adicionarItem,
     "editar-obs": () => { obsTemp = atual.obs; atualizarVisor("#visor-obs", obsTemp, "Ex.: sem cebola"); mostrar("teclado-obs"); },
     "ir-nome": () => { atualizarVisor("#visor-nome", nomeCliente, "Digite seu nome"); mostrar("nome"); },
-    "pix-voltar": () => { pedidoPix = null; irPagamento(); },
-    "pix-pago": () => finalizar(pedidoPix.num, "pix"),
+    "pix-voltar": () => { cancelarPixBackend(); pedidoPix = null; $("#btn-pix-pago").style.display = ""; $("#pix-status").textContent = ""; irPagamento(); },
+    "pix-pago": () => { if (!pedidoPix.backendId) finalizar(pedidoPix.num, "pix"); },
     "confirmar": confirmarPedido,
     "sair-admin": () => { montarCardapio(); mostrar("inicio"); },
     "imprimir-teste": () => {
@@ -3349,8 +3425,16 @@ var qrcode = function() {
     setTimeout(conferir, 20000);
   }
 
+  // ---------------------------------------------------------------- backend local do totem
+  // Quando o app é aberto pelo backend do PC do totem (http://localhost:3000), o Pix é confirmado
+  // automaticamente e a impressão sai direto na impressora. Em qualquer outro lugar, segue o modo simples.
+  if (location.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
+    fetch("/api/saude", { signal: AbortSignal.timeout(3000) }).then((r) => r.json())
+      .then((j) => { if (j && j.ok) backend = j; }).catch(() => {});
+  }
+
   // gancho para testes automatizados (não interfere no uso normal)
-  window.__totem = { abrirItem, acoes, estado: () => ({ carrinho, nomeCliente, atual, formaPagamento, pedidoPix }), mostrar, renderCarrinho, montarRecibo, payloadPix, crc16 };
+  window.__totem = { abrirItem, acoes, estado: () => ({ carrinho, nomeCliente, atual, formaPagamento, pedidoPix, backend }), mostrar, renderCarrinho, montarRecibo, payloadPix, crc16 };
 })();
 </script>
 </body>
